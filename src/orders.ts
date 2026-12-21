@@ -11,7 +11,8 @@ import { RestClient as GateClient, type SubmitSpotOrderReq } from "gateio-api";
 import { CBAdvancedTradeClient, type SubmitAdvTradeOrderRequest } from "coinbase-api";
 import { SpotClient as KrakenSpotClient, type SpotSubmitOrderParams } from "@siebly/kraken-api";
 import { SpotClient as HtxSpotClient, type SpotV1OrderPlaceReq } from "@siebly/htx-api";
-import { fetchExchangeOrderBook, normalizeBase } from "./orderbook.js";
+import { fetchExchangeOrderBook } from "./orderbook.js";
+import { assertExchange, assertPositive, assertSymbol } from "./validation.js";
 import { bookToTicker } from "./ticker.js";
 import type {
   ApiKeyCredentials,
@@ -151,7 +152,7 @@ export function prepareLimitOrder(
 
 function requireKeys(exchange: ExchangeId, creds: ApiKeyCredentials | undefined): ApiKeyCredentials {
   if (!creds) {
-    throw new Error(`No credentials configured for ${exchange}. Pass them via createCryptoLangChainTools({ credentials }).`);
+    throw new Error(`No credentials configured for ${exchange}. Pass them via createCryptoMastraTools({ credentials }).`);
   }
   return creds;
 }
@@ -223,19 +224,20 @@ export async function placeLimitOrder(
   input: LimitOrderInput,
   options: PlaceLimitOrderOptions = {},
 ): Promise<LimitOrderResult> {
-  const maxNotionalUsd = options.maxNotionalUsd ?? 100;
-  const maxDistanceBps = options.maxDistanceFromMidBps ?? 1000;
+  const exchange = assertExchange(input.exchange);
+  const base = assertSymbol(input.symbol, "symbol");
+  const maxNotionalUsd = assertPositive(options.maxNotionalUsd ?? 100, "maxNotionalUsd");
+  const maxDistanceBps = assertPositive(options.maxDistanceFromMidBps ?? 1000, "maxDistanceFromMidBps");
   const dryRun = input.dryRun ?? true;
 
-  if (!(input.size > 0) || !(input.price > 0)) {
-    throw new Error("size and price must both be positive numbers.");
-  }
+  assertPositive(input.size, "size");
+  assertPositive(input.price, "price");
   const notionalUsd = input.size * input.price;
   if (notionalUsd > maxNotionalUsd) {
     throw new Error(`Order notional ${notionalUsd.toFixed(2)} USD exceeds maxNotionalUsd ${maxNotionalUsd}.`);
   }
 
-  const book = await fetchExchangeOrderBook(input.exchange, normalizeBase(input.symbol), 5);
+  const book = await fetchExchangeOrderBook(exchange, base, 5);
   const ticker = bookToTicker(book);
   const distanceFromMidBps = Math.round(((input.price - ticker.midPrice) / ticker.midPrice) * 10_000 * 100) / 100;
   if (Math.abs(distanceFromMidBps) > maxDistanceBps) {
@@ -244,7 +246,7 @@ export async function placeLimitOrder(
 
   const size = toDecimalString(input.size);
   const price = toDecimalString(input.price);
-  const prepared = prepareLimitOrder(input.exchange, book.market, input.side, size, price);
+  const prepared = prepareLimitOrder(exchange, book.market, input.side, size, price);
 
   const result: LimitOrderResult = {
     exchange: input.exchange,

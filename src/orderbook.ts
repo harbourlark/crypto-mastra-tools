@@ -1,13 +1,5 @@
-import { RestClient as HyperliquidClient } from "@siebly/hyperliquid-api";
-import { MainClient as BinanceClient } from "binance";
-import { RestClientV5 as BybitClient } from "bybit-api";
-import { RestClient as OkxClient } from "okx-api";
-import { RestClientV2 as BitgetClient } from "bitget-api";
-import { SpotClient as KucoinSpotClient } from "kucoin-api";
-import { RestClient as GateClient } from "gateio-api";
-import { CBAdvancedTradeClient } from "coinbase-api";
-import { SpotClient as KrakenSpotClient } from "@siebly/kraken-api";
-import { SpotClient as HtxSpotClient } from "@siebly/htx-api";
+import { getPublicClient } from "./clients.js";
+import { assertExchange, assertRange, assertSymbol } from "./validation.js";
 import type {
   BookLevel,
   ExchangeDescriptor,
@@ -122,12 +114,14 @@ export async function fetchExchangeOrderBook(
   rawSymbol: string,
   depth = 50,
 ): Promise<NormalizedOrderBook> {
-  const base = normalizeBase(rawSymbol);
+  const validExchange = assertExchange(exchange);
+  const base = assertSymbol(rawSymbol, "symbol");
+  const safeDepth = assertRange(depth, 1, 500, "depth");
   const started = performance.now();
 
-  switch (exchange) {
+  switch (validExchange) {
     case "hyperliquid": {
-      const client = new HyperliquidClient();
+      const client = getPublicClient("hyperliquid");
       const book = await client.getOrderBook({ coin: base });
       if (!book || !book.levels) {
         throw new Error(`No order book returned for ${base} on Hyperliquid`);
@@ -145,11 +139,11 @@ export async function fetchExchangeOrderBook(
     }
 
     case "binance": {
-      const client = new BinanceClient();
+      const client = getPublicClient("binance");
       const market = `${base}USDT`;
       const book = await client.getOrderBook({
         symbol: market,
-        limit: Math.min(depth, 500),
+        limit: Math.min(safeDepth, 500),
       });
       return {
         exchange,
@@ -163,12 +157,12 @@ export async function fetchExchangeOrderBook(
     }
 
     case "bybit": {
-      const client = new BybitClient();
+      const client = getPublicClient("bybit");
       const market = `${base}USDT`;
       const res = await client.getOrderbook({
         category: "spot",
         symbol: market,
-        limit: Math.min(depth, 200),
+        limit: Math.min(safeDepth, 200),
       });
       return {
         exchange,
@@ -182,11 +176,11 @@ export async function fetchExchangeOrderBook(
     }
 
     case "okx": {
-      const client = new OkxClient();
+      const client = getPublicClient("okx");
       const market = `${base}-USDT`;
       const books = await client.getOrderBook({
         instId: market,
-        sz: String(Math.min(depth, 400)),
+        sz: String(Math.min(safeDepth, 400)),
       });
       const first = books[0];
       if (!first) {
@@ -204,12 +198,12 @@ export async function fetchExchangeOrderBook(
     }
 
     case "bitget": {
-      const client = new BitgetClient();
+      const client = getPublicClient("bitget");
       const market = `${base}USDT`;
       const res = await client.getSpotOrderBookDepth({
         symbol: market,
         type: "step0",
-        limit: String(Math.min(depth, 150)),
+        limit: String(Math.min(safeDepth, 150)),
       });
       return {
         exchange,
@@ -223,7 +217,7 @@ export async function fetchExchangeOrderBook(
     }
 
     case "kucoin": {
-      const client = new KucoinSpotClient();
+      const client = getPublicClient("kucoin");
       const market = `${base}-USDT`;
       const res = await client.getOrderBookLevel100({ symbol: market });
       return {
@@ -238,11 +232,11 @@ export async function fetchExchangeOrderBook(
     }
 
     case "gateio": {
-      const client = new GateClient();
+      const client = getPublicClient("gateio");
       const market = `${base}_USDT`;
       const book = await client.getSpotOrderBook({
         currency_pair: market,
-        limit: Math.min(depth, 100),
+        limit: Math.min(safeDepth, 100),
       });
       return {
         exchange,
@@ -256,11 +250,11 @@ export async function fetchExchangeOrderBook(
     }
 
     case "coinbase": {
-      const client = new CBAdvancedTradeClient();
+      const client = getPublicClient("coinbase");
       const market = `${base}-USD`;
       const res = await client.getPublicProductBook({
         product_id: market,
-        limit: Math.min(depth, 200),
+        limit: Math.min(safeDepth, 200),
       });
       return {
         exchange,
@@ -280,12 +274,12 @@ export async function fetchExchangeOrderBook(
     }
 
     case "kraken": {
-      const client = new KrakenSpotClient();
+      const client = getPublicClient("kraken");
       const krakenBase = base === "BTC" ? "XBT" : base;
       const market = `${krakenBase}USD`;
       const res = await client.getOrderBook({
         pair: market,
-        count: Math.min(depth, 500),
+        count: Math.min(safeDepth, 500),
       });
       const pairKey = Object.keys(res.result)[0];
       if (!pairKey) {
@@ -304,7 +298,7 @@ export async function fetchExchangeOrderBook(
     }
 
     case "htx": {
-      const client = new HtxSpotClient();
+      const client = getPublicClient("htx");
       const market = `${base.toLowerCase()}usdt`;
       const res = await client.getMarketDepth({
         symbol: market,
@@ -328,11 +322,12 @@ export async function fetchHyperliquidPerps(
   coins?: string[],
   limit = 15,
 ): Promise<HyperliquidPerpSnapshot[]> {
-  const client = new HyperliquidClient();
+  const safeLimit = assertRange(limit, 1, 500, "limit");
+  const client = getPublicClient("hyperliquid");
   const [meta, contexts] = await client.getPerpAssetContexts();
   const wanted =
     coins && coins.length > 0
-      ? new Set(coins.map((c) => normalizeBase(c)))
+      ? new Set(coins.map((c) => assertSymbol(c, "coin")))
       : null;
 
   const rows: HyperliquidPerpSnapshot[] = [];
@@ -356,6 +351,6 @@ export async function fetchHyperliquidPerps(
   }
 
   rows.sort((a, b) => b.dayNotionalVolumeUsd - a.dayNotionalVolumeUsd);
-  return rows.slice(0, limit);
+  return rows.slice(0, safeLimit);
 }
 

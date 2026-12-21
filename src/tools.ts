@@ -6,33 +6,49 @@ import { fetchExchangeOrderBook, fetchHyperliquidPerps } from "./orderbook.js";
 import { placeLimitOrder, type PlaceLimitOrderOptions } from "./orders.js";
 import { bookToTicker, fetchTicker } from "./ticker.js";
 import { ALL_EXCHANGES, INTERVALS, type ExchangeId, type ExchangeTicker } from "./types.js";
+import { assertPositive, resolveExchanges, withTimeout } from "./validation.js";
+
+const DEFAULT_TIMEOUT_MS = 12_000;
 
 const exchangeSchema = z.enum(ALL_EXCHANGES).describe("Exchange id.");
 
 const symbolSchema = z
   .string()
+  .trim()
   .min(1)
   .describe("Base asset, for example BTC, ETH or SOL. Quote suffixes such as USDT or -PERP are stripped.");
 
-const exchangesSchema = z.array(exchangeSchema).optional().describe("Subset of exchanges. Omit for all 10.");
+const exchangesSchema = z.array(exchangeSchema).optional().describe("Subset of exchanges. Omit for the configured defaults.");
+
+export interface MarketToolOptions {
+  /** Default exchanges queried when the caller omits exchanges. Defaults to all 10 active Siebly exchanges. */
+  exchanges?: readonly ExchangeId[];
+  /** Per-exchange network timeout in milliseconds. Defaults to 12000. */
+  timeoutMs?: number;
+}
 
 function errorMessage(err: unknown): string {
   return err instanceof Error ? err.message : String(err);
 }
 
-function pickExchanges(exchanges: readonly ExchangeId[] | undefined): ExchangeId[] | undefined {
-  return exchanges && exchanges.length > 0 ? [...exchanges] : undefined;
+function resolveOptions(options: MarketToolOptions = {}): { exchanges: ExchangeId[]; timeoutMs: number } {
+  const exchanges = resolveExchanges(options.exchanges);
+  const timeoutMs = assertPositive(options.timeoutMs ?? DEFAULT_TIMEOUT_MS, "timeoutMs");
+  return { exchanges, timeoutMs };
 }
 
-export function createTickerTool() {
+export function createTickerTool(options: MarketToolOptions = {}) {
+  const defaults = resolveOptions(options);
   return createTool({
     id: "getCryptoTicker",
     description:
       "Live best bid, best ask, mid price and spread (bps) for a crypto asset across Hyperliquid, Binance, Bybit, OKX, Bitget, KuCoin, Gate.io, Coinbase, Kraken and HTX.",
     inputSchema: z.object({ symbol: symbolSchema, exchanges: exchangesSchema }),
     execute: async ({ symbol, exchanges }) => {
-      const targets: readonly ExchangeId[] = pickExchanges(exchanges) ?? ALL_EXCHANGES;
-      const settled = await Promise.allSettled(targets.map((ex) => fetchTicker(ex, symbol)));
+      const targets = resolveExchanges(exchanges, defaults.exchanges);
+      const settled = await Promise.allSettled(
+        targets.map((ex) => withTimeout(fetchTicker(ex, symbol), defaults.timeoutMs, ex)),
+      );
       const tickers: ExchangeTicker[] = [];
       const errors: { exchange: ExchangeId; message: string }[] = [];
       settled.forEach((s, i) => {
@@ -46,7 +62,8 @@ export function createTickerTool() {
   });
 }
 
-export function createOrderBookTool() {
+export function createOrderBookTool(options: MarketToolOptions = {}) {
+  const defaults = resolveOptions(options);
   return createTool({
     id: "getCryptoOrderbook",
     description: "Live L2 order book (bids, asks, mid and spread) for one asset on one of 10 exchanges.",
@@ -57,7 +74,11 @@ export function createOrderBookTool() {
     }),
     execute: async ({ exchange, symbol, depth }) => {
       const levels = depth ?? 10;
-      const book = await fetchExchangeOrderBook(exchange, symbol, levels);
+      const book = await withTimeout(
+        fetchExchangeOrderBook(exchange, symbol, levels),
+        defaults.timeoutMs,
+        exchange,
+      );
       const ticker = bookToTicker(book);
       return {
         exchange,
@@ -72,7 +93,8 @@ export function createOrderBookTool() {
   });
 }
 
-export function createCandlesTool() {
+export function createCandlesTool(options: MarketToolOptions = {}) {
+  const defaults = resolveOptions(options);
   return createTool({
     id: "getCryptoCandles",
     description: "Live OHLCV candles for one asset on one of 10 exchanges.",
@@ -84,13 +106,18 @@ export function createCandlesTool() {
     }),
     execute: async ({ exchange, symbol, interval, limit }) => {
       const resolved = interval ?? "1h";
-      const candles = await fetchCandles({ exchange, symbol, interval: resolved, limit: limit ?? 24 });
+      const candles = await withTimeout(
+        fetchCandles({ exchange, symbol, interval: resolved, limit: limit ?? 24 }),
+        defaults.timeoutMs,
+        exchange,
+      );
       return { exchange, symbol, interval: resolved, candles };
     },
   });
 }
 
-export function createMarketsTool() {
+export function createMarketsTool(options: MarketToolOptions = {}) {
+  const defaults = resolveOptions(options);
   return createTool({
     id: "getCryptoMarkets",
     description:
@@ -103,23 +130,29 @@ export function createMarketsTool() {
     }),
     execute: async ({ base, query, exchanges, limit }) => {
       const max = limit ?? 20;
-      const options = { exchanges: pickExchanges(exchanges) };
-      const result = base ? await inspectBase(base, options) : await searchMarkets(query ?? "", { ...options, limit: max });
+      const targets = resolveExchanges(exchanges, defaults.exchanges);
+      const marketOptions = { exchanges: targets, timeoutMs: defaults.timeoutMs };
+      const result = base
+        ? await inspectBase(base, marketOptions)
+        : await searchMarkets(query ?? "", { ...marketOptions, limit: max });
       return { ...result, markets: result.markets.slice(0, max) };
     },
   });
 }
 
-export function createHyperliquidFundingTool() {
+export function createHyperliquidFundingTool(options: MarketToolOptions = {}) {
+  const defaults = resolveOptions(options);
   return createTool({
     id: "getHyperliquidFunding",
     description:
       "Live Hyperliquid perpetual funding rates (hourly and annualised), open interest, mark, oracle and mid prices, sorted by 24h notional volume.",
     inputSchema: z.object({
-      coins: z.array(z.string()).optional().describe("Coins to include, for example [\"BTC\", \"ETH\"]. Omit for the top markets."),
+      coins: z.array(z.string()).optional().describe('Coins to include, for example ["BTC", "ETH"]. Omit for the top markets.'),
       limit: z.number().int().min(1).max(100).optional().describe("Maximum perps returned. Defaults to 15."),
     }),
-    execute: async ({ coins, limit }) => ({ perps: await fetchHyperliquidPerps(coins, limit ?? 15) }),
+    execute: async ({ coins, limit }) => ({
+      perps: await withTimeout(fetchHyperliquidPerps(coins, limit ?? 15), defaults.timeoutMs, "hyperliquid"),
+    }),
   });
 }
 
@@ -140,18 +173,18 @@ export function createLimitOrderTool(options: PlaceLimitOrderOptions = {}) {
   });
 }
 
-export interface CryptoMastraToolsOptions extends PlaceLimitOrderOptions {
+export interface CryptoMastraToolsOptions extends PlaceLimitOrderOptions, MarketToolOptions {
   /** Include prepareOrPlaceLimitOrder. Defaults to true; the tool itself still defaults to dry run. */
   includeOrderTool?: boolean;
 }
 
-function createReadOnlyTools() {
+function createReadOnlyTools(options: MarketToolOptions = {}) {
   return {
-    getCryptoTicker: createTickerTool(),
-    getCryptoOrderbook: createOrderBookTool(),
-    getCryptoCandles: createCandlesTool(),
-    getCryptoMarkets: createMarketsTool(),
-    getHyperliquidFunding: createHyperliquidFundingTool(),
+    getCryptoTicker: createTickerTool(options),
+    getCryptoOrderbook: createOrderBookTool(options),
+    getCryptoCandles: createCandlesTool(options),
+    getCryptoMarkets: createMarketsTool(options),
+    getHyperliquidFunding: createHyperliquidFundingTool(options),
   };
 }
 
@@ -162,8 +195,8 @@ export type CryptoMastraTools = CryptoMarketDataTools & { prepareOrPlaceLimitOrd
 export function createCryptoMastraTools(options: CryptoMastraToolsOptions & { includeOrderTool: false }): CryptoMarketDataTools;
 export function createCryptoMastraTools(options?: CryptoMastraToolsOptions): CryptoMastraTools;
 export function createCryptoMastraTools(options: CryptoMastraToolsOptions = {}): CryptoMarketDataTools | CryptoMastraTools {
-  const { includeOrderTool = true, ...orderOptions } = options;
-  const tools = createReadOnlyTools();
+  const { includeOrderTool = true, exchanges, timeoutMs, ...orderOptions } = options;
+  const tools = createReadOnlyTools({ exchanges, timeoutMs });
   return includeOrderTool ? { ...tools, prepareOrPlaceLimitOrder: createLimitOrderTool(orderOptions) } : tools;
 }
 

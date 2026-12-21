@@ -1,56 +1,71 @@
 import {
   ALL_EXCHANGES,
+  clearClientCache,
   createCryptoMastraTools,
-  fetchHyperliquidPerps,
-  inspectBase,
+  fetchCandles,
+  fetchExchangeOrderBook,
+  getPublicClient,
   placeLimitOrder,
-  type Candle,
   type ExchangeId,
-  type ExchangeTicker,
 } from "../index.js";
 
-// Live mainnet smoke test: every call goes through each Mastra tool's execute method.
 let failures = 0;
-function check(label: string, ok: boolean, detail: string): void {
+
+function check(label: string, ok: boolean, detail: string) {
+  console.log((ok ? "PASS" : "FAIL") + " " + label + " - " + detail);
   if (!ok) failures++;
-  console.log((ok ? "PASS " : "FAIL ") + label + ": " + detail);
 }
+
+async function checkRejects(label: string, fn: () => Promise<unknown>) {
+  try {
+    await fn();
+    check(label, false, "expected rejection but resolved");
+  } catch (err) {
+    check(label, true, "rejected as expected: " + message(err));
+  }
+}
+
 function message(err: unknown): string {
   return err instanceof Error ? err.message : String(err);
 }
 
-interface ExecutableTool<I> {
-  execute?: (input: I) => Promise<unknown>;
+async function run<T, I>(tool: { execute?: (input: I, ctx: Record<string, never>) => Promise<unknown> }, input: I): Promise<T> {
+  if (!tool.execute) throw new Error("Tool missing execute()");
+  return (await tool.execute(input, {})) as T;
 }
-// Tools are created without outputSchema, so results are typed by the caller from the library's own return types.
-async function run<O, I>(tool: ExecutableTool<I>, input: I): Promise<O> {
-  if (!tool.execute) throw new Error("Tool has no execute method");
-  const out = await tool.execute(input);
-  if (!out || typeof out !== "object") throw new Error("Tool returned no output");
-  if ("error" in out && out.error === true) throw new Error("message" in out ? String(out.message) : "Tool error");
-  return out as O;
-}
-type TickerResult = { tickers: ExchangeTicker[]; errors: { exchange: ExchangeId; message: string }[] };
-type CandlesResult = { candles: Candle[] };
+
+const tools = createCryptoMastraTools();
+
+type TickerResult = {
+  symbol: string;
+  tickers: { exchange: ExchangeId; market: string; midPrice: number; spreadBps: number }[];
+  errors: { exchange: ExchangeId; message: string }[];
+};
+type CandleResult = { candles: { close: number }[] };
 type BookResult = { market: string; midPrice: number; spreadBps: number; bids: unknown[]; asks: unknown[] };
-type MarketsResult = Awaited<ReturnType<typeof inspectBase>>;
-type FundingResult = { perps: Awaited<ReturnType<typeof fetchHyperliquidPerps>> };
-type OrderResult = Awaited<ReturnType<typeof placeLimitOrder>>;
+type MarketsResult = { markets: { exchange: ExchangeId; symbol: string }[]; errors: { exchange: ExchangeId; message: string }[] };
+type FundingResult = { perps: { coin: string; markPrice: number; fundingRateAnnualisedPct: number; openInterest: number }[] };
+type OrderResult = { dryRun: boolean; notionalUsd: number; distanceFromMidBps: number };
 
-const tools = createCryptoMastraTools({ maxNotionalUsd: 50 });
-const readOnly = createCryptoMastraTools({ includeOrderTool: false });
-check("toolset", Object.keys(tools).length === 6 && Object.keys(readOnly).length === 5, Object.keys(tools).join(", "));
-
-const ticker = await run<TickerResult, Parameters<NonNullable<typeof tools.getCryptoTicker.execute>>[0]>(tools.getCryptoTicker, { symbol: "BTC" });
-for (const t of ticker.tickers) check("ticker " + t.exchange, t.midPrice > 0, t.market + " mid " + t.midPrice + " spread " + t.spreadBps + " bps (" + t.latencyMs + " ms)");
+// 1. Live mainnet zero-key checks across all 10 exchanges
+const ticker = await run<TickerResult, Parameters<NonNullable<typeof tools.getCryptoTicker.execute>>[0]>(
+  tools.getCryptoTicker,
+  { symbol: "BTC" },
+);
+for (const t of ticker.tickers) {
+  check("ticker " + t.exchange, t.midPrice > 0, t.market + " mid " + t.midPrice + " spread " + t.spreadBps + " bps");
+}
 for (const e of ticker.errors) check("ticker " + e.exchange, false, e.message);
 console.log("getCryptoTicker: " + ticker.tickers.length + "/" + ALL_EXCHANGES.length + " exchanges");
 
 let candleOk = 0;
 for (const exchange of ALL_EXCHANGES) {
   try {
-    const res = await run<CandlesResult, Parameters<NonNullable<typeof tools.getCryptoCandles.execute>>[0]>(tools.getCryptoCandles, { exchange, symbol: "BTC", interval: "1h", limit: 5 });
-    const ok = res.candles.length > 0;
+    const res = await run<CandleResult, Parameters<NonNullable<typeof tools.getCryptoCandles.execute>>[0]>(
+      tools.getCryptoCandles,
+      { exchange, symbol: "BTC", interval: "1h", limit: 3 },
+    );
+    const ok = res.candles.length > 0 && res.candles.every((c) => c.close > 0);
     if (ok) candleOk++;
     check("candles " + exchange, ok, res.candles.length + " candles, last close " + res.candles.at(-1)?.close);
   } catch (err) {
@@ -60,21 +75,61 @@ for (const exchange of ALL_EXCHANGES) {
 console.log("getCryptoCandles: " + candleOk + "/" + ALL_EXCHANGES.length + " exchanges");
 
 for (const exchange of ["hyperliquid", "binance"] as const) {
-  const book = await run<BookResult, Parameters<NonNullable<typeof tools.getCryptoOrderbook.execute>>[0]>(tools.getCryptoOrderbook, { exchange, symbol: "ETH", depth: 5 });
+  const book = await run<BookResult, Parameters<NonNullable<typeof tools.getCryptoOrderbook.execute>>[0]>(
+    tools.getCryptoOrderbook,
+    { exchange, symbol: "ETH", depth: 5 },
+  );
   check("orderbook " + exchange, book.bids.length > 0 && book.asks.length > 0, book.market + " mid " + book.midPrice + " spread " + book.spreadBps + " bps");
 }
 
-const markets = await run<MarketsResult, Parameters<NonNullable<typeof tools.getCryptoMarkets.execute>>[0]>(tools.getCryptoMarkets, { base: "BTC" });
+const markets = await run<MarketsResult, Parameters<NonNullable<typeof tools.getCryptoMarkets.execute>>[0]>(
+  tools.getCryptoMarkets,
+  { base: "BTC" },
+);
 check("markets BTC", markets.markets.length > 0, markets.markets.length + " primary markets: " + markets.markets.map((m) => m.exchange + ":" + m.symbol).join(", "));
 
-const funding = await run<FundingResult, Parameters<NonNullable<typeof tools.getHyperliquidFunding.execute>>[0]>(tools.getHyperliquidFunding, { coins: ["BTC", "ETH", "SOL"] });
-for (const p of funding.perps) check("funding " + p.coin, p.markPrice > 0, "mark " + p.markPrice + " funding " + p.fundingRateAnnualisedPct + "% APR OI " + p.openInterest);
+const funding = await run<FundingResult, Parameters<NonNullable<typeof tools.getHyperliquidFunding.execute>>[0]>(
+  tools.getHyperliquidFunding,
+  { coins: ["BTC", "ETH", "SOL"] },
+);
+for (const p of funding.perps) {
+  check("funding " + p.coin, p.markPrice > 0, "mark " + p.markPrice + " funding " + p.fundingRateAnnualisedPct + "% APR OI " + p.openInterest);
+}
 
 for (const exchange of ["hyperliquid", "binance"] as const) {
   const mid = ticker.tickers.find((t) => t.exchange === exchange)?.midPrice ?? 0;
-  const order = await run<OrderResult, Parameters<NonNullable<typeof tools.prepareOrPlaceLimitOrder.execute>>[0]>(tools.prepareOrPlaceLimitOrder, { exchange, symbol: "BTC", side: "buy", size: 0.0002, price: Math.round(mid * 0.97) });
+  const order = await run<OrderResult, Parameters<NonNullable<typeof tools.prepareOrPlaceLimitOrder.execute>>[0]>(
+    tools.prepareOrPlaceLimitOrder,
+    { exchange, symbol: "BTC", side: "buy", size: 0.0002, price: Math.round(mid * 0.97) },
+  );
   check("limit order dry run " + exchange, order.dryRun === true, "notional " + order.notionalUsd + " USD, " + order.distanceFromMidBps + " bps from mid");
 }
+
+// 2. Local validation, deduplication, guardrail and client cache checks
+const hlA = getPublicClient("hyperliquid");
+const hlB = getPublicClient("hyperliquid");
+clearClientCache();
+const hlC = getPublicClient("hyperliquid");
+check("client cache reuse + clear", hlA === hlB && hlA !== hlC, "reuses cached instance and resets on clearClientCache()");
+
+const dedupeTools = createCryptoMastraTools({ exchanges: ["hyperliquid", "hyperliquid", "binance"], includeOrderTool: false });
+const dedupeRes = await run<TickerResult, Parameters<NonNullable<typeof dedupeTools.getCryptoTicker.execute>>[0]>(
+  dedupeTools.getCryptoTicker,
+  { symbol: "BTC" },
+);
+check("exchange dedupe", dedupeRes.tickers.length === 2, "returned " + dedupeRes.tickers.length + " unique tickers");
+
+await checkRejects("reject blank symbol", () => fetchExchangeOrderBook("hyperliquid", "   ", 5));
+await checkRejects("reject unknown exchange", () => fetchExchangeOrderBook("unknown" as ExchangeId, "BTC", 5));
+await checkRejects("reject invalid candle limit", () => fetchCandles({ exchange: "hyperliquid", symbol: "BTC", limit: 0 }));
+
+const hlMid = ticker.tickers.find((t) => t.exchange === "hyperliquid")?.midPrice ?? 50_000;
+await checkRejects("reject notional cap", () =>
+  placeLimitOrder({ exchange: "hyperliquid", symbol: "BTC", side: "buy", size: 1, price: hlMid, dryRun: true }, { maxNotionalUsd: 100 }),
+);
+await checkRejects("reject distance guardrail", () =>
+  placeLimitOrder({ exchange: "hyperliquid", symbol: "BTC", side: "buy", size: 0.0001, price: Math.round(hlMid * 0.5), dryRun: true }),
+);
 
 console.log(failures === 0 ? "ALL PASS" : failures + " FAILED");
 if (failures > 0) process.exitCode = 1;

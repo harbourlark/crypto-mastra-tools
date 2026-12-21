@@ -1,13 +1,5 @@
-import { RestClient as HyperliquidClient } from '@siebly/hyperliquid-api';
-import { MainClient as BinanceClient } from 'binance';
-import { RestClientV5 as BybitClient } from 'bybit-api';
-import { RestClient as OkxClient } from 'okx-api';
-import { RestClientV2 as BitgetClient } from 'bitget-api';
-import { SpotClient as KucoinSpotClient } from 'kucoin-api';
-import { RestClient as GateClient } from 'gateio-api';
-import { CBAdvancedTradeClient as CoinbaseClient } from 'coinbase-api';
-import { SpotClient as KrakenSpotClient } from '@siebly/kraken-api';
-import { SpotClient as HtxSpotClient } from '@siebly/htx-api';
+import { getPublicClient } from './clients.js';
+import { assertPositive, assertRange, assertSymbol, resolveExchanges, withTimeout } from './validation.js';
 
 import {
   ALL_EXCHANGES,
@@ -38,24 +30,9 @@ function normaliseKrakenAsset(raw: string): string {
   return upper;
 }
 
-function withTimeout<T>(promise: Promise<T>, ms: number, label: string): Promise<T> {
-  return new Promise<T>((resolve, reject) => {
-    const timer = setTimeout(() => reject(new Error(`${label} timed out after ${ms}ms`)), ms);
-    promise.then(
-      (val) => {
-        clearTimeout(timer);
-        resolve(val);
-      },
-      (err) => {
-        clearTimeout(timer);
-        reject(err);
-      },
-    );
-  });
-}
 
 async function fetchHyperliquid(): Promise<MarketSpec[]> {
-  const client = new HyperliquidClient();
+  const client = getPublicClient('hyperliquid');
   const meta = await client.getPerpMetadata();
   return meta.universe.map((asset) => ({
     exchange: 'hyperliquid',
@@ -72,7 +49,7 @@ async function fetchHyperliquid(): Promise<MarketSpec[]> {
 }
 
 async function fetchBinance(): Promise<MarketSpec[]> {
-  const client = new BinanceClient();
+  const client = getPublicClient('binance');
   const info = await client.getExchangeInfo();
   return info.symbols.map((s) => {
     const priceFilter = s.filters.find((f) => f.filterType === 'PRICE_FILTER');
@@ -99,7 +76,7 @@ async function fetchBinance(): Promise<MarketSpec[]> {
 }
 
 async function fetchBybit(): Promise<MarketSpec[]> {
-  const client = new BybitClient();
+  const client = getPublicClient('bybit');
   const res = await client.getInstrumentsInfo({ category: 'spot' });
   return res.result.list.map((item) => ({
     exchange: 'bybit',
@@ -115,7 +92,7 @@ async function fetchBybit(): Promise<MarketSpec[]> {
 }
 
 async function fetchOkx(): Promise<MarketSpec[]> {
-  const client = new OkxClient();
+  const client = getPublicClient('okx');
   const list = await client.getInstruments({ instType: 'SPOT' });
   return list.map((item) => ({
     exchange: 'okx',
@@ -131,7 +108,7 @@ async function fetchOkx(): Promise<MarketSpec[]> {
 }
 
 async function fetchBitget(): Promise<MarketSpec[]> {
-  const client = new BitgetClient();
+  const client = getPublicClient('bitget');
   const res = await client.getSpotSymbolInfo();
   return res.data.map((item) => ({
     exchange: 'bitget',
@@ -147,7 +124,7 @@ async function fetchBitget(): Promise<MarketSpec[]> {
 }
 
 async function fetchKucoin(): Promise<MarketSpec[]> {
-  const client = new KucoinSpotClient();
+  const client = getPublicClient('kucoin');
   const res = await client.getSymbols();
   return res.data.map((item) => ({
     exchange: 'kucoin',
@@ -163,7 +140,7 @@ async function fetchKucoin(): Promise<MarketSpec[]> {
 }
 
 async function fetchGateio(): Promise<MarketSpec[]> {
-  const client = new GateClient();
+  const client = getPublicClient('gateio');
   const list = await client.getSpotCurrencyPairs();
   return list.map((item) => ({
     exchange: 'gateio',
@@ -179,7 +156,7 @@ async function fetchGateio(): Promise<MarketSpec[]> {
 }
 
 async function fetchCoinbase(): Promise<MarketSpec[]> {
-  const client = new CoinbaseClient();
+  const client = getPublicClient('coinbase');
   const res = await client.getPublicProducts({ product_type: 'SPOT' });
   const products = res.products ?? [];
   return products.map((item) => ({
@@ -196,7 +173,7 @@ async function fetchCoinbase(): Promise<MarketSpec[]> {
 }
 
 async function fetchKraken(): Promise<MarketSpec[]> {
-  const client = new KrakenSpotClient();
+  const client = getPublicClient('kraken');
   const res = await client.getAssetPairs();
   return Object.entries(res.result).map(([key, pair]) => {
     const wsParts = pair.wsname ? pair.wsname.split('/') : null;
@@ -223,7 +200,7 @@ async function fetchKraken(): Promise<MarketSpec[]> {
 }
 
 async function fetchHtx(): Promise<MarketSpec[]> {
-  const client = new HtxSpotClient();
+  const client = getPublicClient('htx');
   const res = await client.getTradingSymbols();
   return res.data.map((item) => ({
     exchange: 'htx',
@@ -254,10 +231,8 @@ const FETCHERS: Record<ExchangeId, () => Promise<MarketSpec[]>> = {
 export async function fetchMarkets(
   options: FetchMarketsOptions = {},
 ): Promise<FetchMarketsResult> {
-  const exchanges = options.exchanges && options.exchanges.length > 0
-    ? options.exchanges
-    : [...ALL_EXCHANGES];
-  const timeoutMs = options.timeoutMs ?? 12_000;
+  const exchanges = resolveExchanges(options.exchanges);
+  const timeoutMs = assertPositive(options.timeoutMs ?? 12_000, 'timeoutMs');
 
   const settled = await Promise.allSettled(
     exchanges.map((ex) => withTimeout(FETCHERS[ex](), timeoutMs, ex)),
@@ -292,7 +267,7 @@ export async function inspectBase(
   baseAsset: string,
   options: FetchMarketsOptions & { quote?: string } = {},
 ): Promise<FetchMarketsResult> {
-  const targetBase = baseAsset.trim().toUpperCase();
+  const targetBase = assertSymbol(baseAsset, 'baseAsset');
   const targetQuote = options.quote?.trim().toUpperCase();
   const result = await fetchMarkets(options);
 
@@ -313,7 +288,7 @@ export async function inspectBase(
       arr.push(m);
       byExchange.set(m.exchange, arr);
     }
-    for (const ex of options.exchanges ?? ALL_EXCHANGES) {
+    for (const ex of resolveExchanges(options.exchanges)) {
       const rows = byExchange.get(ex);
       if (!rows || rows.length === 0) continue;
       rows.sort(
@@ -342,7 +317,7 @@ export async function searchMarkets(
       m.base.includes(q) ||
       m.quote.includes(q),
   );
-  const limit = options.limit ?? 50;
+  const limit = assertRange(options.limit ?? 50, 1, 500, 'limit');
   return {
     markets: filtered.slice(0, limit),
     errors: result.errors,
