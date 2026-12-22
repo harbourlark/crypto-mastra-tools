@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.2.0 - 2026-12-22
+
+- Added pure zero-network `crypto-mastra-tools/analytics` subpath export (`computeOrderBookImbalance`, `summariseCrossExchangeSpread`, `summariseCandles`, `rankHyperliquidFundingExtremes`).
+- Added 4 new Mastra `createTool()` analytics tools (`analyseCryptoOrderbookImbalance`, `analyseCrossExchangeSpread`, `analyseHyperliquidFundingExtremes`, `analyseCryptoCandles`), bringing the default toolset to 10 tools with `includeAnalyticsTools` toggle on `createCryptoMastraTools`.
+- Added deterministic `node:test` unit test suite (`test/analytics.test.mjs`) wired into `npm test`, `prepublishOnly`, and Node 20/22 CI.
+- Extended live mainnet `npm run smoke` to verify all 4 analytics tools alongside all 10 active Siebly exchanges.
+- Exported validation helpers from the package entry point and refreshed `README.md`.
+
 ## 0.1.1 - 2026-12-21
 
 - Added `src/clients.ts` lazy per-exchange Siebly REST client cache (`getPublicClient`, `getHtxFuturesClient`, `clearClientCache`) across order books, candles and markets.

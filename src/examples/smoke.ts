@@ -105,6 +105,52 @@ for (const exchange of ["hyperliquid", "binance"] as const) {
   check("limit order dry run " + exchange, order.dryRun === true, "notional " + order.notionalUsd + " USD, " + order.distanceFromMidBps + " bps from mid");
 }
 
+// 1b. Live mainnet analytics tool checks
+type ImbalanceResult = { exchange: ExchangeId; levelsAnalysed: number; midPrice: number; bias: string; bidShare: number };
+type SpreadResult = { summary: { venueCount: number; medianMid: number; midDispersionBps: number; crossedSpreadBps: number } };
+type FundingExtremesResult = { universeCount: number; highestPositive: { coin: string }[]; mostNegative: { coin: string }[] };
+type CandleSummaryResult = { count: number; vwap: number; changePct: number; realisedVolatilityBps: number };
+
+const imbalance = await run<ImbalanceResult, Parameters<NonNullable<typeof tools.analyseCryptoOrderbookImbalance.execute>>[0]>(
+  tools.analyseCryptoOrderbookImbalance,
+  { exchange: "hyperliquid", symbol: "BTC", levels: 10 },
+);
+check(
+  "analytics orderbook imbalance",
+  imbalance.midPrice > 0 && imbalance.levelsAnalysed > 0,
+  "hyperliquid BTC " + imbalance.bias + " (bidShare " + imbalance.bidShare + ")",
+);
+
+const spread = await run<SpreadResult, Parameters<NonNullable<typeof tools.analyseCrossExchangeSpread.execute>>[0]>(
+  tools.analyseCrossExchangeSpread,
+  { symbol: "BTC", exchanges: ["hyperliquid", "binance", "coinbase"] },
+);
+check(
+  "analytics cross-exchange spread",
+  spread.summary.venueCount === 3 && spread.summary.medianMid > 0,
+  "median " + spread.summary.medianMid + " dispersion " + spread.summary.midDispersionBps + " bps",
+);
+
+const extremes = await run<FundingExtremesResult, Parameters<NonNullable<typeof tools.analyseHyperliquidFundingExtremes.execute>>[0]>(
+  tools.analyseHyperliquidFundingExtremes,
+  { universeLimit: 30, limit: 3 },
+);
+check(
+  "analytics funding extremes",
+  extremes.universeCount >= 3 && extremes.highestPositive.length === 3 && extremes.mostNegative.length === 3,
+  "scanned " + extremes.universeCount + " perps, top positive " + extremes.highestPositive[0]?.coin + ", most negative " + extremes.mostNegative[0]?.coin,
+);
+
+const candleSummary = await run<CandleSummaryResult, Parameters<NonNullable<typeof tools.analyseCryptoCandles.execute>>[0]>(
+  tools.analyseCryptoCandles,
+  { exchange: "hyperliquid", symbol: "ETH", interval: "1h", limit: 12 },
+);
+check(
+  "analytics candle summary",
+  candleSummary.count >= 2 && candleSummary.vwap > 0,
+  "ETH 1h (" + candleSummary.count + " bars) VWAP " + candleSummary.vwap + " change " + candleSummary.changePct + "%",
+);
+
 // 2. Local validation, deduplication, guardrail and client cache checks
 const hlA = getPublicClient("hyperliquid");
 const hlB = getPublicClient("hyperliquid");

@@ -5,22 +5,26 @@
 [![TypeScript](https://img.shields.io/badge/TypeScript-5.9-blue)](https://www.typescriptlang.org/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](./LICENSE)
 
-Typed [Mastra](https://mastra.ai) (`@mastra/core`) tools for live crypto market data, Hyperliquid perpetual funding, and guarded limit orders across **10 exchanges** via the open-source [Siebly](https://siebly.io) TypeScript SDKs ([docs.siebly.com](https://docs.siebly.com/)).
+Typed [Mastra](https://mastra.ai) (`@mastra/core`) tools for live crypto market data, market analytics, Hyperliquid perpetual funding, and guarded limit orders across **10 exchanges** via the open-source [Siebly](https://siebly.io) TypeScript SDKs ([docs.siebly.com](https://docs.siebly.com/)).
 
-Zero hardcoded exchange URLs, zero raw `fetch()` calls, lazy per-exchange SDK client reuse, and a dry-run-by-default order guardrail.
+Zero hardcoded exchange URLs, zero raw `fetch()` calls, lazy per-exchange SDK client reuse, a pure zero-network `crypto-mastra-tools/analytics` subpath, and a dry-run-by-default order guardrail.
 
 ## Architecture
 
 ```text
   Mastra Agent (@mastra/core)
     |
-    +--> createCryptoMastraTools({ exchanges?, timeoutMs?, includeOrderTool?, credentials?, maxNotionalUsd? })
-           |-- getCryptoTicker          (best bid/ask/mid/spread across up to 10 exchanges)
-           |-- getCryptoOrderbook       (live L2 bids/asks on any supported exchange)
-           |-- getCryptoCandles         (OHLCV candles: 1m, 5m, 15m, 1h, 4h, 1d)
-           |-- getCryptoMarkets         (instrument metadata: tick/step/min size, leverage)
-           |-- getHyperliquidFunding    (1h & annualised funding, OI, mark/oracle/mid)
-           +-- prepareOrPlaceLimitOrder (dry-run by default; notional & distance guardrails)
+    +--> createCryptoMastraTools({ exchanges?, timeoutMs?, includeAnalyticsTools?, includeOrderTool?, credentials?, maxNotionalUsd? })
+           |-- getCryptoTicker                   (best bid/ask/mid/spread across up to 10 exchanges)
+           |-- getCryptoOrderbook                (live L2 bids/asks on any supported exchange)
+           |-- getCryptoCandles                  (OHLCV candles: 1m, 5m, 15m, 1h, 4h, 1d)
+           |-- getCryptoMarkets                  (instrument metadata: tick/step/min size, leverage)
+           |-- getHyperliquidFunding             (1h & annualised funding, OI, mark/oracle/mid)
+           |-- analyseCryptoOrderbookImbalance   (L2 notional depth, bid/ask share & bias)
+           |-- analyseCrossExchangeSpread        (lowest ask, highest bid, median mid & dispersion)
+           |-- analyseHyperliquidFundingExtremes (top positive & most negative funding APRs)
+           |-- analyseCryptoCandles              (VWAP, period return, bar range & realised vol)
+           +-- prepareOrPlaceLimitOrder          (dry-run by default; notional & distance guardrails)
                   |
                   +--> Lazy Siebly REST client cache (getPublicClient / clearClientCache)
                          |-- @siebly/hyperliquid-api  | binance       | bybit-api
@@ -35,7 +39,7 @@ Zero hardcoded exchange URLs, zero raw `fetch()` calls, lazy per-exchange SDK cl
 npm install crypto-mastra-tools @mastra/core
 ```
 
-Create a Mastra `Agent` with all 6 tools (read-only market data requires zero API keys):
+Create a Mastra `Agent` with all 10 tools (read-only market data and analytics require zero API keys):
 
 ```ts
 import { Agent } from "@mastra/core/agent";
@@ -53,15 +57,16 @@ const marketAgent = new Agent({
 });
 
 const result = await marketAgent.generate(
-  "Compare live BTC mid prices across Hyperliquid, Binance and Coinbase, then check Hyperliquid BTC funding.",
+  "Compare live BTC spreads across Hyperliquid, Binance and Coinbase, then rank the most extreme Hyperliquid perp funding rates.",
 );
 console.log(result.text);
 ```
 
-To expose read-only market tools only (omitting `prepareOrPlaceLimitOrder`):
+To expose read-only market and analytics tools only (omitting `prepareOrPlaceLimitOrder`), or disable the 4 analytics tools:
 
 ```ts
 const readOnlyTools = createCryptoMastraTools({ includeOrderTool: false });
+const coreToolsOnly = createCryptoMastraTools({ includeOrderTool: false, includeAnalyticsTools: false });
 ```
 
 ## Tools reference
@@ -73,16 +78,34 @@ const readOnlyTools = createCryptoMastraTools({ includeOrderTool: false });
 | `getCryptoCandles` | Live OHLCV candles | `exchange`, `symbol`, `interval?` (`1m`..`1d`), `limit?` (1-200) |
 | `getCryptoMarkets` | Live instrument specs (tick size, step size, min size, max leverage) | `base?`, `query?`, `exchanges?`, `limit?` |
 | `getHyperliquidFunding` | Live Hyperliquid perp funding (1h & annualised %), OI, 24h volume | `coins?`, `limit?` |
+| `analyseCryptoOrderbookImbalance` | Live L2 notional depth, bid share, signed imbalance and bias | `exchange`, `symbol`, `levels?` (1-50, default 10) |
+| `analyseCrossExchangeSpread` | Cross-venue lowest ask, highest bid, median mid, dispersion and crossed spread | `symbol`, `exchanges?` |
+| `analyseHyperliquidFundingExtremes` | Ranks highest positive and most negative Hyperliquid perp funding APRs | `universeLimit?` (5-150, default 40), `limit?` (1-20, default 5) |
+| `analyseCryptoCandles` | Period return, high/low, total volume, VWAP, average range and realised vol (bps) | `exchange`, `symbol`, `interval?`, `limit?` (2-200, default 24) |
 | `prepareOrPlaceLimitOrder` | Validates a limit order against live mid and USD notional cap; dry-run by default | `exchange`, `symbol`, `side`, `size`, `price`, `dryRun?` |
 
 ### Options (`CryptoMastraToolsOptions`)
 
 - `exchanges`: default subset of exchanges used when a caller omits `exchanges` (automatically validated and deduplicated; defaults to all 10).
 - `timeoutMs`: per-exchange network timeout in milliseconds (default `12000`).
+- `includeAnalyticsTools`: set to `false` to omit the 4 live analytics tools (default `true`).
 - `includeOrderTool`: set to `false` to omit `prepareOrPlaceLimitOrder` (default `true`).
 - `maxNotionalUsd`: maximum order notional in USD before rejecting (default `100`).
 - `maxDistanceFromMidBps`: maximum distance from the live mid price in basis points before rejecting (default `1000`, i.e. 10%).
 - `credentials`: optional per-exchange credentials map used only when `dryRun: false` is explicitly passed.
+
+## Pure analytics subpath (`crypto-mastra-tools/analytics`)
+
+Import the zero-network analytics helpers directly without loading Mastra or any exchange client:
+
+```ts
+import {
+  computeOrderBookImbalance,
+  summariseCrossExchangeSpread,
+  summariseCandles,
+  rankHyperliquidFundingExtremes,
+} from "crypto-mastra-tools/analytics";
+```
 
 ## Programmatic TypeScript API
 
@@ -132,16 +155,17 @@ All market data and order signing run through the 10 active open-source [Siebly]
 - **Hyperliquid agent wallets**: on Hyperliquid, use a dedicated Hyperliquid API (agent) wallet authorised only for trading, never your primary master wallet private key.
 - See [SECURITY.md](./SECURITY.md) for reporting vulnerabilities.
 
-## Verification (live mainnet smoke test, zero keys)
+## Verification (unit tests + live mainnet smoke test, zero keys)
 
 ```bash
 npm install
 npm run typecheck
 npm run build
+npm test
 npm run smoke
 ```
 
-`npm run smoke` runs live mainnet calls across all 10 exchanges (tickers, candles, order books, markets, Hyperliquid funding, dry-run orders) plus local validation, deduplication, guardrail and client-cache checks without any API keys.
+`npm test` runs the deterministic zero-network `node:test` suite covering analytics, validation and tool factory options. `npm run smoke` runs live mainnet calls across all 10 exchanges (tickers, candles, order books, markets, Hyperliquid funding, all 4 analytics tools, dry-run orders) plus local validation, deduplication, guardrail and client-cache checks without any API keys.
 
 ## Troubleshooting
 
@@ -155,6 +179,7 @@ npm run smoke
 - [crypto-exchange-mcp-server](https://github.com/harbourlark/crypto-exchange-mcp-server) - Multi-exchange MCP server across all 10 Siebly SDKs
 - [crypto-ai-sdk-tools](https://github.com/harbourlark/crypto-ai-sdk-tools) - Vercel AI SDK tools across all 10 exchanges
 - [crypto-openai-agent-tools](https://github.com/harbourlark/crypto-openai-agent-tools) - OpenAI Agents SDK (`@openai/agents`) tools across all 10 exchanges
+- [crypto-langchain-tools](https://github.com/harbourlark/crypto-langchain-tools) - LangChain.js tools across all 10 exchanges
 - [hyperliquid-viem-kit](https://github.com/harbourlark/hyperliquid-viem-kit) - Hyperliquid + viem TypeScript toolkit
 - [siebly.io](https://siebly.io) / [siebly.com](https://siebly.com) / [docs.siebly.com](https://docs.siebly.com/)
 
